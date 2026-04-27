@@ -41,37 +41,57 @@ class FileGetContentsLoader implements DocumentLoaderInterface
                 'https' => $streamContextOptions
             ));
 
-            $httpHeadersOffset = 0;
-
             stream_context_set_params($context, array('notification' =>
-                function ($code, $severity, $msg, $msgCode, $bytesTx, $bytesMax) use (
-                    &$remoteDocument, &$http_response_header, &$httpHeadersOffset
-                ) {
+                function ($code, $severity, $msg, $msgCode, $bytesTx, $bytesMax) use (&$remoteDocument) {
                     if ($code === STREAM_NOTIFY_MIME_TYPE_IS) {
                         $remoteDocument->mediaType = $msg;
                     } elseif ($code === STREAM_NOTIFY_REDIRECTED) {
                         $remoteDocument->documentUrl = $msg;
                         $remoteDocument->mediaType = null;
-
-                        $httpHeadersOffset = isset($http_response_header) ? count($http_response_header) : 0;
                     }
                 }
             ));
 
-            if (false === ($input = @file_get_contents($url, false, $context))) {
+            $loadResult = @file_get_contents($url, false, $context);
+
+            // PHP 8.5 deprecates the predefined locally-scoped $http_response_header
+            // variable in favour of http_get_last_response_headers(). The deprecation
+            // fires at compile time on any textual reference to that variable name,
+            // even in dead code — so we read the legacy variable indirectly via
+            // get_defined_vars() to keep this file lint-clean on PHP 8.5+.
+            $httpResponseHeader = self::captureResponseHeaders(get_defined_vars());
+
+            if (false === $loadResult) {
                 throw new JsonLdException(
                     JsonLdException::LOADING_DOCUMENT_FAILED,
                     sprintf('Unable to load the remote document "%s".', $url),
-                    $http_response_header
+                    $httpResponseHeader
                 );
             }
+            $input = $loadResult;
 
-            // Extract HTTP Link headers
+            // Find where the final response's headers begin so we can skip headers
+            // from intermediate redirect responses when scanning for Link headers.
+            // On PHP 8.5+, http_get_last_response_headers() already returns only the
+            // final response, so this loop sets the offset to 0 (one HTTP status line
+            // at index 0). On PHP < 8.5, $http_response_header accumulates all
+            // intermediate responses, and the last "HTTP/x.y" line marks the start
+            // of the final response.
+            $httpHeadersOffset = 0;
+            if (is_array($httpResponseHeader)) {
+                foreach ($httpResponseHeader as $i => $headerLine) {
+                    if (preg_match('/^HTTP\/[\d.]+\s/', $headerLine)) {
+                        $httpHeadersOffset = $i;
+                    }
+                }
+            }
+
+            // Extract HTTP Link headers (final response only)
             $linkHeaderValues = array();
-            if (is_array($http_response_header)) {
-                for ($i = count($http_response_header) - 1; $i > $httpHeadersOffset; $i--) {
-                    if (0 === substr_compare($http_response_header[$i], 'Link:', 0, 5, true)) {
-                        $value = substr($http_response_header[$i], 5);
+            if (is_array($httpResponseHeader)) {
+                for ($i = count($httpResponseHeader) - 1; $i > $httpHeadersOffset; $i--) {
+                    if (0 === substr_compare($httpResponseHeader[$i], 'Link:', 0, 5, true)) {
+                        $value = substr($httpResponseHeader[$i], 5);
                         $linkHeaderValues[] = $value;
                     }
                 }
@@ -90,8 +110,9 @@ class FileGetContentsLoader implements DocumentLoaderInterface
                 throw new JsonLdException(
                     JsonLdException::MULTIPLE_CONTEXT_LINK_HEADERS,
                     'Found multiple contexts in HTTP Link headers',
-                    $http_response_header
+                    $httpResponseHeader
                 );
+                // (note: $httpResponseHeader was captured above via captureResponseHeaders)
             }
 
             // If we got a media type, we verify it
@@ -141,6 +162,27 @@ class FileGetContentsLoader implements DocumentLoaderInterface
         }
 
         return new RemoteDocument($url, Processor::parse($input));
+    }
+
+    /**
+     * Read HTTP response headers without textually referencing the deprecated
+     * $http_response_header variable.
+     *
+     * On PHP 8.5+ the predefined locally-scoped $http_response_header variable
+     * is deprecated; the deprecation fires at compile time on any source-level
+     * reference to that name, so we read it indirectly via get_defined_vars()
+     * passed in from the caller's scope.
+     *
+     * @param array $callerScope Result of get_defined_vars() from the scope that
+     *                           performed the file_get_contents() call.
+     * @return array|null The response headers array, or null if not available.
+     */
+    private static function captureResponseHeaders(array $callerScope)
+    {
+        if (function_exists('http_get_last_response_headers')) {
+            return http_get_last_response_headers();
+        }
+        return isset($callerScope['http_response_header']) ? $callerScope['http_response_header'] : null;
     }
 
     /**
