@@ -1482,6 +1482,13 @@ class Processor
             $result['isKeyword'] = true;
             $result['compactArrays'] = (bool) (('@list' !== $property) && ('@graph' !== $property));
         } else {
+            // Guard: PHP 8.x emits a runtime deprecation if null is used as an
+            // array offset. Coerce to '' explicitly (PHP would do this implicitly,
+            // but emit a deprecation while doing so).
+            if (null === $property) {
+                $property = '';
+            }
+
             $def = (isset($activectx[$property])) ? $activectx[$property] : null;
 
             if (null !== $def) {
@@ -2070,6 +2077,13 @@ class Processor
     {
         if ((null !== $id) && isset($this->blankNodeMap[$id])) {
             return $this->blankNodeMap[$id];
+        }
+
+        // Guard: PHP 8.x emits a runtime deprecation if null is used as an
+        // array offset. Coerce to '' explicitly (PHP would do this implicitly,
+        // but emit a deprecation while doing so).
+        if (null === $id) {
+            $id = '';
         }
 
         $bnode = '_:b' . $this->blankNodeCounter++;
